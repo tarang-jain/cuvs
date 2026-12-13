@@ -93,6 +93,10 @@ struct CUVS_EXPORT index : cuvs::neighbors::index {
    *
    * This class stores a non-owning reference to the dataset and norms.
    * Having precomputed norms gives us a performance advantage at query time.
+   * The caller must keep the borrowed buffers alive until all uses of this index complete.
+   * If the norms are borrowed from another index, updating that owner invalidates its old norms
+   * views. Complete searches using this index before updating the owner, then rebuild this index
+   * or refresh its dataset and norms with update_dataset() before further use.
    */
   index(raft::resources const& res,
         raft::device_matrix_view<const T, int64_t, raft::row_major> dataset_view,
@@ -116,7 +120,11 @@ struct CUVS_EXPORT index : cuvs::neighbors::index {
   /** Construct a brute force index from dataset
    *
    * This class stores a non-owning reference to the dataset and norms, with
-   * the dataset being supplied on device in a col_major format
+   * the dataset being supplied on device in a col_major format.
+   * The caller must keep the borrowed norms alive until all uses of this index complete.
+   * If the norms are borrowed from another index, updating that owner invalidates its old norms
+   * views. Complete searches using this index before updating the owner, then rebuild this index
+   * or refresh its dataset and norms with update_dataset() before further use.
    */
   index(raft::resources const& res,
         raft::device_matrix_view<const T, int64_t, raft::col_major> dataset_view,
@@ -126,14 +134,36 @@ struct CUVS_EXPORT index : cuvs::neighbors::index {
 
   /**
    * Replace the dataset with a new dataset.
+   * Cached norms are recomputed for distance metrics that use them.
+   * The index stores a non-owning view. The caller must keep the dataset alive.
+   *
+   * Updating invalidates views of the previous index-owned norms, even if the dataset storage
+   * stays the same. Reacquire norms() after the update if has_norms() is true. Rebuild or refresh
+   * any other index borrowing the old norms before using it again.
+   *
+   * Before calling, the caller must ensure all queued work using the previous dataset or norms
+   * has completed, including work on other CUDA streams and work using borrowed views.
+   * The caller must serialize host access to this index during the update and order subsequent
+   * GPU work after the update work on the CUDA stream supplied by res, using stream
+   * synchronization or explicit dependencies when accessing the index from another stream.
    */
   void update_dataset(raft::resources const& res,
                       raft::device_matrix_view<const T, int64_t, raft::row_major> dataset);
 
   /**
    * Replace the dataset with a new dataset.
+   * Cached norms are recomputed for distance metrics that use them.
    *
    * We create a copy of the dataset on the device. The index manages the lifetime of this copy.
+   * Updating invalidates views of the previous index-owned dataset and norms. Reacquire norms()
+   * after the update if has_norms() is true. Rebuild or refresh any other index borrowing the old
+   * buffers before using it again.
+   *
+   * Before calling, the caller must ensure all queued work using the previous dataset or norms
+   * has completed, including work on other CUDA streams and work using borrowed views.
+   * The caller must serialize host access to this index during the update and order subsequent
+   * GPU work after the update work on the CUDA stream supplied by res, using stream
+   * synchronization or explicit dependencies when accessing the index from another stream.
    */
   void update_dataset(raft::resources const& res,
                       raft::host_matrix_view<const T, int64_t, raft::row_major> dataset);
@@ -156,7 +186,13 @@ struct CUVS_EXPORT index : cuvs::neighbors::index {
     return dataset_view_;
   }
 
-  /** Dataset norms */
+  /** Dataset norms.
+   *
+   * Returns a non-owning view. Updating this index invalidates views of its previous owned norms.
+   * Complete all work using such views before updating, then reacquire norms() if has_norms() is
+   * true. An index borrowing these norms must be rebuilt or refreshed before further use.
+   * When these norms are borrowed, the caller must also preserve the backing buffer's lifetime.
+   */
   raft::device_vector_view<const DistT, int64_t, raft::row_major> norms() const
   {
     return norms_view_.value();
@@ -316,6 +352,47 @@ auto build(raft::resources const& handle,
   raft::device_matrix_view<const half, int64_t, raft::col_major> dataset,
   cuvs::distance::DistanceType metric = cuvs::distance::DistanceType::L2Unexpanded,
   float metric_arg                    = 0) -> cuvs::neighbors::brute_force::index<half, float>;
+
+/**
+ * @brief Build the index from an int8 dataset for efficient search.
+ *
+ * The index is searched with int8 queries. Distances are computed on the int8 values with one
+ * cuBLAS GEMM per tile, so only the L2, inner product and cosine metrics are supported. The
+ * dataset and queries must be row-major with a dimension divisible by 4, and filtered search is
+ * not available.
+ *
+ * Usage example:
+ * @code{.cpp}
+ *   using namespace cuvs::neighbors;
+ *   // create and fill the index from a [N, D] int8 dataset
+ *   brute_force::index_params index_params;
+ *   auto index = brute_force::build(handle, index_params, dataset);
+ * @endcode
+ *
+ * @param[in] handle
+ * @param[in] index_params parameters such as the distance metric to use
+ * @param[in] dataset a device pointer to a row-major matrix [n_rows, dim]
+ *
+ * @return the constructed brute force index
+ */
+auto build(raft::resources const& handle,
+           const cuvs::neighbors::brute_force::index_params& index_params,
+           raft::device_matrix_view<const int8_t, int64_t, raft::row_major> dataset)
+  -> cuvs::neighbors::brute_force::index<int8_t, float>;
+
+/**
+ * @brief Build the index from an int8 dataset for efficient search.
+ *
+ * @param[in] handle
+ * @param[in] index_params parameters such as the distance metric to use
+ * @param[in] dataset a host pointer to a row-major matrix [n_rows, dim]
+ *
+ * @return the constructed brute-force index
+ */
+auto build(raft::resources const& handle,
+           const cuvs::neighbors::brute_force::index_params& index_params,
+           raft::host_matrix_view<const int8_t, int64_t, raft::row_major> dataset)
+  -> cuvs::neighbors::brute_force::index<int8_t, float>;
 /**
  * @}
  */
@@ -593,6 +670,30 @@ void search(raft::resources const& handle,
                            raft::device_matrix_view<float, int64_t, raft::row_major> distances,
                            const cuvs::neighbors::filtering::base_filter& sample_filter =
                              cuvs::neighbors::filtering::none_sample_filter{});
+
+/**
+ * @brief Search ANN using the constructed int8 index.
+ *
+ * Distances are those of the int8 values, returned as float. Squared L2 distances are computed
+ * with integer arithmetic and are exact up to dimension 1024.
+ *
+ * @param[in] handle
+ * @param[in] params parameters configuring the search
+ * @param[in] index brute-force constructed index
+ * @param[in] queries a device pointer to a row-major matrix [n_queries, index->dim()]
+ * @param[out] neighbors a device pointer to the indices of the neighbors in the source dataset
+ * [n_queries, k]
+ * @param[out] distances a device pointer to the distances to the selected neighbors [n_queries, k]
+ * @param[in] sample_filter must be `none_sample_filter`; filtered search is not available for int8
+ */
+void search(raft::resources const& handle,
+            const cuvs::neighbors::brute_force::search_params& params,
+            const cuvs::neighbors::brute_force::index<int8_t, float>& index,
+            raft::device_matrix_view<const int8_t, int64_t, raft::row_major> queries,
+            raft::device_matrix_view<int64_t, int64_t, raft::row_major> neighbors,
+            raft::device_matrix_view<float, int64_t, raft::row_major> distances,
+            const cuvs::neighbors::filtering::base_filter& sample_filter =
+              cuvs::neighbors::filtering::none_sample_filter{});
 /**
  * @}
  */
