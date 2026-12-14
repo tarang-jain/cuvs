@@ -8,6 +8,7 @@
 #include <raft/core/device_mdspan.hpp>
 #include <raft/core/error.hpp>
 #include <raft/core/host_mdspan.hpp>
+#include <raft/core/logger.hpp>
 #include <raft/core/pinned_mdarray.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resources.hpp>
@@ -22,10 +23,24 @@
 
 #include <cuda_runtime_api.h>
 
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <algorithm>
+#include <cerrno>
+#include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
+#include <exception>
+#include <fstream>
+#include <mutex>
 #include <optional>
+#include <sstream>
+#include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -212,12 +227,28 @@ class kmeans_batch_loader<DataT, IndexT, false> {
 
     if (std::any_of(
           pageable_partitions_.begin(), pageable_partitions_.end(), [](bool v) { return v; })) {
-      // Only a batch-sized host allocation per device slot. Already pinned/registered inputs
-      // retain the original direct H2D path without staging memory.
-      for (int slot = 0; slot < num_slots(); ++slot) {
-        host_buffers_[slot].emplace(
-          raft::make_pinned_vector<DataT, std::size_t>(res, max_batch_elements));
+      // Pageable (e.g. mmap-backed) input goes through a three-stage pipeline: a background reader
+      // copies batches ahead, in consumption order, into a ring of pinned buffers with several
+      // threads (stage 1, disk -> pinned); queue_h2d issues the pinned -> device copy on the copy
+      // stream (stage 2) while the main stream computes on the other device slot (stage 3).
+      // Already pinned/registered inputs keep the direct H2D path without staging memory.
+      stages_.resize(kPinnedStages);
+      // Slack so O_DIRECT reads can start at an aligned address and cover an aligned file range.
+      const std::size_t slack = (3 * kDirectAlign + sizeof(DataT) - 1) / sizeof(DataT);
+      for (auto& st : stages_) {
+        st.buf.emplace(
+          raft::make_pinned_vector<DataT, std::size_t>(res, max_batch_elements + slack));
+        st.h2d_done = make_event();
       }
+      // A pageable partition mapped from a file larger than physical memory is read with O_DIRECT:
+      // the page cache cannot hold it, so every pass reads it from disk anyway, and going through
+      // the cache only adds page reclaim, which limits mmap reads to a few GB/s.
+      direct_.resize(partitions.size());
+      for (std::size_t p = 0; p < partitions.size(); ++p) {
+        if (pageable_partitions_[p]) { direct_[p] = resolve_direct(partitions[p].data_handle()); }
+      }
+      RAFT_CUDA_TRY(cudaGetDevice(&device_id_));
+      reader_ = std::thread([this] { reader_loop(); });
     }
   }
 
@@ -228,6 +259,17 @@ class kmeans_batch_loader<DataT, IndexT, false> {
 
   ~kmeans_batch_loader() noexcept
   {
+    if (reader_.joinable()) {
+      {
+        std::lock_guard lock(mu_);
+        stop_ = true;
+      }
+      cv_.notify_all();
+      reader_.join();
+    }
+    for (auto const& d : direct_) {
+      if (d.fd >= 0) { close(d.fd); }
+    }
     // Drain both streams before events and staging buffers are destroyed, including on exceptions.
     if (!batches_.empty()) {
       raft::resource::sync_stream(*res_);
@@ -373,20 +415,231 @@ class kmeans_batch_loader<DataT, IndexT, false> {
       batch.input.data_handle() + batch.descriptor.offset() * batch.input.extent(1);
     const auto elements = batch.descriptor.size() * batch.input.extent(1);
     const bool pageable = pageable_partitions_[batch.descriptor.partition()];
-    if (pageable) {
-      // The host slot can be refilled after its previous H2D, while its device slot is computing.
-      if (host_reusable_[slot] != nullptr) {
-        RAFT_CUDA_TRY(cudaEventSynchronize(host_reusable_[slot]));
-      } else {
-        host_reusable_[slot] = make_event();
-      }
-      std::memcpy(host_buffers_[slot]->data_handle(), source, elements * sizeof(DataT));
-      source = host_buffers_[slot]->data_handle();
+    if (!pageable) {
+      // Pinned H2D submission returns without waiting for the device-slot reuse event.
+      raft::copy(buffer_ptrs_[slot], source, elements, copy_stream_);
+      return;
     }
-    // Pinned H2D submission returns without waiting for the device-slot reuse event. Direct
-    // pageable cudaMemcpyAsync may block here and prevent the next batch's compute being queued.
-    raft::copy(buffer_ptrs_[slot], source, elements, copy_stream_);
-    if (pageable) { RAFT_CUDA_TRY(cudaEventRecord(host_reusable_[slot], copy_stream_.get())); }
+    // Wait for the reader to have batch `pos` in a pinned stage, then queue its H2D. The stage
+    // returns to the reader once this copy has completed (h2d_done).
+    std::unique_lock lock(mu_);
+    if (pos != expected_pos_) {
+      // Out-of-order request: restart the read-ahead from `pos`; stale reads are discarded.
+      ++generation_;
+      next_read_pos_ = pos;
+      for (auto& st : stages_) {
+        if (st.state == stage_state::ready) { st.state = stage_state::free; }
+      }
+      cv_.notify_all();
+    }
+    expected_pos_ = (pos + 1) % batches_.size();
+    host_stage* found = nullptr;
+    cv_.wait(lock, [&] {
+      if (reader_error_) { return true; }
+      for (auto& st : stages_) {
+        if (st.state == stage_state::ready && st.pos == pos) {
+          found = &st;
+          return true;
+        }
+      }
+      return false;
+    });
+    if (reader_error_) { std::rethrow_exception(reader_error_); }
+    raft::copy(buffer_ptrs_[slot], found->data, elements, copy_stream_);
+    RAFT_CUDA_TRY(cudaEventRecord(found->h2d_done, copy_stream_.get()));
+    found->state = stage_state::in_h2d;
+    found->order = h2d_counter_++;
+    lock.unlock();
+    cv_.notify_all();
+  }
+
+  struct direct_source {
+    int fd                  = -1;
+    std::size_t file_offset = 0;  // file offset of the partition's first element
+  };
+  static constexpr std::size_t kDirectAlign = 4096;
+  /** Pinned read-ahead buffers of a batch each, and threads that fill one buffer. */
+  static constexpr int kPinnedStages = 4;
+  static constexpr int kReadThreads  = 8;
+
+  /**
+   * If `ptr` lies in a mapping of a regular file larger than physical memory (found in
+   * /proc/self/maps), opens that file with O_DIRECT and returns it with the file offset of `ptr`.
+   */
+  static direct_source resolve_direct(DataT const* ptr)
+  {
+    const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
+    std::ifstream maps("/proc/self/maps");
+    std::string line;
+    while (std::getline(maps, line)) {
+      std::istringstream ls(line);
+      std::string range, perms, offset, dev, inode, path;
+      ls >> range >> perms >> offset >> dev >> inode;
+      std::getline(ls >> std::ws, path);
+      const auto dash         = range.find('-');
+      const std::uintptr_t lo = std::stoull(range.substr(0, dash), nullptr, 16);
+      const std::uintptr_t hi = std::stoull(range.substr(dash + 1), nullptr, 16);
+      if (addr < lo || addr >= hi) { continue; }
+      if (path.empty() || path[0] != '/') { return {}; }
+      const int fd = open(path.c_str(), O_RDONLY | O_DIRECT);
+      if (fd < 0) { return {}; }
+      struct stat st {};
+      const auto phys_bytes = static_cast<std::uintmax_t>(sysconf(_SC_PHYS_PAGES)) *
+                              static_cast<std::uintmax_t>(sysconf(_SC_PAGESIZE));
+      if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+          static_cast<std::uintmax_t>(st.st_size) <= phys_bytes) {
+        close(fd);
+        return {};
+      }
+      return {fd, static_cast<std::size_t>(std::stoull(offset, nullptr, 16)) + (addr - lo)};
+    }
+    return {};
+  }
+
+  /**
+   * O_DIRECT parallel read of `bytes` at file offset `off`; returns the data pointer in `buf`, or
+   * nullptr if a read failed.
+   */
+  DataT* read_direct(int fd, std::size_t off, std::size_t bytes, DataT* buf)
+  {
+    const auto A        = kDirectAlign;
+    auto* base          = reinterpret_cast<char*>(
+      (reinterpret_cast<std::uintptr_t>(buf) + A - 1) & ~static_cast<std::uintptr_t>(A - 1));
+    const auto begin    = off & ~(A - 1);
+    const auto shift    = off - begin;
+    const auto total    = ((shift + bytes + A - 1) / A) * A;
+    const int n         = kReadThreads;
+    const auto chunk    = (((total + n - 1) / n) + A - 1) / A * A;
+    std::vector<std::thread> workers;
+    std::vector<int> errs(n, 0);
+    for (int t = 0; t < n; ++t) {
+      const std::size_t b = std::min(total, static_cast<std::size_t>(t) * chunk);
+      const std::size_t e = std::min(total, b + chunk);
+      if (b >= e) { break; }
+      workers.emplace_back([=, &errs] {
+        std::size_t done = b;
+        while (done < e) {
+          const auto r = pread(fd, base + done, e - done, static_cast<off_t>(begin + done));
+          if (r < 0) {
+            if (errno == EINTR) { continue; }
+            errs[t] = errno;
+            return;
+          }
+          if (r == 0) { break; }  // end of file: the tail past the data is padding
+          done += static_cast<std::size_t>(r);
+        }
+        if (done < std::min(e, shift + bytes)) { errs[t] = EIO; }
+      });
+    }
+    for (auto& w : workers) {
+      w.join();
+    }
+    for (int e : errs) {
+      if (e != 0) { return nullptr; }
+    }
+    return reinterpret_cast<DataT*>(base + shift);
+  }
+
+  /** Copy one batch from (pageable) input into a pinned stage with `kReadThreads` threads. */
+  DataT* read_batch(std::size_t pos, DataT* dst)
+  {
+    auto const& batch = batches_[pos];
+    auto const* src = batch.input.data_handle() + batch.descriptor.offset() * batch.input.extent(1);
+    const std::size_t bytes = batch.descriptor.size() * batch.input.extent(1) * sizeof(DataT);
+    auto& direct            = direct_[batch.descriptor.partition()];
+    if (direct.fd >= 0) {
+      const auto off =
+        direct.file_offset + batch.descriptor.offset() * batch.input.extent(1) * sizeof(DataT);
+      if (auto* data = read_direct(direct.fd, off, bytes, dst); data != nullptr) { return data; }
+      // O_DIRECT is not usable here (e.g. unsupported by the file system): copy from the mapping.
+      RAFT_LOG_DEBUG("KMeans batch loader: O_DIRECT read failed, copying from the mapping");
+      close(direct.fd);
+      direct.fd = -1;
+    }
+    // Ask the kernel to start reading the batch after this one while this one is copied.
+    const auto next = (pos + 1) % batches_.size();
+    if (pageable_partitions_[batches_[next].descriptor.partition()]) {
+      auto const& nb = batches_[next];
+      auto const* nsrc =
+        reinterpret_cast<const char*>(nb.input.data_handle() + nb.descriptor.offset() * nb.input.extent(1));
+      const std::size_t nbytes = nb.descriptor.size() * nb.input.extent(1) * sizeof(DataT);
+      const auto page          = static_cast<std::uintptr_t>(sysconf(_SC_PAGESIZE));
+      const auto begin         = reinterpret_cast<std::uintptr_t>(nsrc) & ~(page - 1);
+      const auto end           = reinterpret_cast<std::uintptr_t>(nsrc) + nbytes;
+      static_cast<void>(posix_madvise(reinterpret_cast<void*>(begin), end - begin, POSIX_MADV_WILLNEED));
+    }
+    const int n                = kReadThreads;
+    const std::size_t chunk    = (bytes + n - 1) / n;
+    std::vector<std::thread> workers;
+    workers.reserve(n);
+    for (int t = 0; t < n; ++t) {
+      const std::size_t b = std::min(bytes, static_cast<std::size_t>(t) * chunk);
+      const std::size_t e = std::min(bytes, b + chunk);
+      if (b >= e) { break; }
+      workers.emplace_back([=] {
+        std::memcpy(reinterpret_cast<char*>(dst) + b, reinterpret_cast<const char*>(src) + b, e - b);
+      });
+    }
+    for (auto& w : workers) {
+      w.join();
+    }
+    return dst;
+  }
+
+  /** Stage 1: read batches ahead, in the cyclic order KMeans consumes them, into free stages. */
+  void reader_loop()
+  {
+    try {
+      RAFT_CUDA_TRY(cudaSetDevice(device_id_));
+      std::unique_lock lock(mu_);
+      while (!stop_) {
+        host_stage* st = nullptr;
+        for (auto& s : stages_) {
+          if (s.state == stage_state::free) {
+            st = &s;
+            break;
+          }
+        }
+        if (st == nullptr) {
+          // Reclaim the oldest stage whose H2D was queued once that copy has finished.
+          host_stage* oldest = nullptr;
+          for (auto& s : stages_) {
+            if (s.state == stage_state::in_h2d && (oldest == nullptr || s.order < oldest->order)) {
+              oldest = &s;
+            }
+          }
+          if (oldest == nullptr) {
+            cv_.wait(lock);
+            continue;
+          }
+          auto event = oldest->h2d_done;
+          lock.unlock();
+          RAFT_CUDA_TRY(cudaEventSynchronize(event));
+          lock.lock();
+          if (oldest->state == stage_state::in_h2d) { oldest->state = stage_state::free; }
+          continue;
+        }
+        const std::size_t pos = next_read_pos_;
+        next_read_pos_        = (pos + 1) % batches_.size();
+        const auto gen        = generation_;
+        st->state             = stage_state::reading;
+        st->pos               = pos;
+        if (!pageable_partitions_[batches_[pos].descriptor.partition()]) {
+          st->state = stage_state::free;  // pinned partitions are copied directly
+          continue;
+        }
+        lock.unlock();
+        DataT* data = read_batch(pos, st->buf->data_handle());
+        lock.lock();
+        st->data  = data;
+        st->state = gen == generation_ ? stage_state::ready : stage_state::free;
+        cv_.notify_all();
+      }
+    } catch (...) {
+      std::lock_guard guard(mu_);
+      reader_error_ = std::current_exception();
+      cv_.notify_all();
+    }
   }
 
   static bool is_pageable(DataT const* ptr)
@@ -418,9 +671,29 @@ class kmeans_batch_loader<DataT, IndexT, false> {
   cudaEvent_t reusable_[2] = {nullptr, nullptr};
   std::vector<cudaEvent_t> events_;
   std::vector<bool> pageable_partitions_;
-  std::optional<raft::pinned_vector<DataT, std::size_t>> host_buffers_[2];
-  // Separate from ready_: mixed pinned partitions can reuse ready_ without using host_buffers_.
-  cudaEvent_t host_reusable_[2] = {nullptr, nullptr};
+
+  // Stage-1 (disk -> pinned) read-ahead for pageable partitions; see the constructor.
+  enum class stage_state { free, reading, ready, in_h2d };
+  struct host_stage {
+    std::optional<raft::pinned_vector<DataT, std::size_t>> buf;
+    DataT* data             = nullptr;  // batch start inside buf
+    std::size_t pos         = 0;
+    stage_state state       = stage_state::free;
+    cudaEvent_t h2d_done    = nullptr;
+    unsigned long long order = 0;
+  };
+  std::vector<host_stage> stages_;
+  std::vector<direct_source> direct_;
+  int device_id_    = 0;
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::thread reader_;
+  std::size_t next_read_pos_          = 0;
+  std::size_t expected_pos_           = 0;
+  unsigned long long generation_      = 0;
+  unsigned long long h2d_counter_     = 0;
+  bool stop_                          = false;
+  std::exception_ptr reader_error_;
 };
 
 }  // namespace cuvs::cluster::kmeans::detail
